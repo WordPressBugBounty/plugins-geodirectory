@@ -735,38 +735,58 @@ function geodir_get_between_latlon( $lat, $lon, $dist = '', $unit = '' ) {
 		}
 	}
 
-	$dist = geodir_sanitize_float( $dist ) > 0 ? geodir_sanitize_float( $dist ) : 5;
+	$dist = geodir_sanitize_float( $dist );
+	if ( $dist <= 0 ) {
+		$dist = 5;
+	}
 
 	// Convert distance to miles
 	if ( $unit != 'miles' ) {
 		$dist = $dist * 0.6213711922;
 	}
 
-	// sanatize just in case
-	$lat = filter_var( $lat, FILTER_SANITIZE_NUMBER_FLOAT, FILTER_FLAG_ALLOW_FRACTION );
-	$lon = filter_var( $lon, FILTER_SANITIZE_NUMBER_FLOAT, FILTER_FLAG_ALLOW_FRACTION );
+	// Sanitize the coordinates. geodir_sanitize_latlon() parses the float and clamps it to a
+	// valid range (-90..90 / -180..180), returning null for non-numeric input. This avoids the
+	// fatal TypeError that arithmetic on a non-numeric/empty value triggers on PHP 8+.
+	$lat = geodir_sanitize_latlon( $lat, 'lat', null );
+	$lon = geodir_sanitize_latlon( $lon, 'lon', null );
 
-	$lat1 = $lat - ( $dist / 69 );
-	$lat2 = $lat + ( $dist / 69 );
-	$lon1 = $lon - ( $dist / abs( cos( deg2rad( $lat ) ) * 69 ) );
-	$lon2 = $lon + ( $dist / abs( cos( deg2rad( $lat ) ) * 69 ) );
+	$empty = array(
+		'lat1' => '',
+		'lat2' => '',
+		'lon1' => '',
+		'lon2' => '',
+	);
 
-	$rlat1 = min( $lat1, $lat2 );
-	$rlat2 = max( $lat1, $lat2 );
-	$rlon1 = min( $lon1, $lon2 );
-	$rlon2 = max( $lon1, $lon2 );
+	// Invalid coordinates: return empty bounds so no bogus geo filter is applied.
+	if ( $lat === null || $lon === null ) {
+		return $empty;
+	}
 
-	if ( ! is_numeric( $rlat1 ) ) {
-		$rlat1 = '';
+	$lat_delta = $dist / 69;
+	$lat1      = $lat - $lat_delta;
+	$lat2      = $lat + $lat_delta;
+
+	$cos = cos( deg2rad( $lat ) );
+
+	if ( abs( $cos ) < 1e-9 ) {
+		$lon1 = -180.0;
+		$lon2 = 180.0;
+	} else {
+		$lon_delta = $dist / abs( $cos * 69 );
+		$lon1      = $lon - $lon_delta;
+		$lon2      = $lon + $lon_delta;
 	}
-	if ( ! is_numeric( $rlat2 ) ) {
-		$rlat2 = '';
-	}
-	if ( ! is_numeric( $rlon1 ) ) {
-		$rlon1 = '';
-	}
-	if ( ! is_numeric( $rlon2 ) ) {
-		$rlon2 = '';
+
+	// Order the bounds and clamp them to valid geographic ranges.
+	$rlat1 = max( -90.0, min( $lat1, $lat2 ) );
+	$rlat2 = min( 90.0, max( $lat1, $lat2 ) );
+	$rlon1 = max( -180.0, min( $lon1, $lon2 ) );
+	$rlon2 = min( 180.0, max( $lon1, $lon2 ) );
+
+	// is_finite() (unlike is_numeric()) catches INF/NAN; fall back to empty bounds if anything slipped through.
+	if ( ! is_finite( $rlat1 ) || ! is_finite( $rlat2 ) || ! is_finite( $rlon1 ) || ! is_finite( $rlon2 ) ) {
+		return $empty;
 	}
 
 	return array(
@@ -776,8 +796,6 @@ function geodir_get_between_latlon( $lat, $lon, $dist = '', $unit = '' ) {
 		'lon2' => $rlon2,
 	);
 }
-
-
 
 /**
  * Calculate the great circle distance between two points identified by longitude and latitude.
@@ -3003,29 +3021,65 @@ function geodir_locale_cache_key() {
  * @return bool True on success, false on failure.
  */
 function geodir_cache_set( $key, $data, $group = '', $expire = 0 ) {
-	$key = geodir_cache_prefix() . $key;
-
-	if ( ! ( function_exists( 'wp_cache_supports' ) && wp_cache_supports( 'flush_group' ) ) ) {
-		$groups = wp_cache_get( 'geodir_cache_groups' );
-
-		if ( ! is_array( $groups ) ) {
-			$groups = array();
-		}
-
-		$_group = ! empty( $group ) ? $group : 'geodir_no_group';
-
-		if ( empty( $groups[ $_group ] ) ) {
-			$groups[ $_group ] = array();
-		}
-
-		if ( ! in_array( $key , $groups[ $_group ] ) ) {
-			$groups[ $_group ][] = $key ;
-
-			wp_cache_set( 'geodir_cache_groups', $groups );
-		}
-	}
+	$key = geodir_cache_group_key( $key, $group );
 
 	return wp_cache_set( $key, $data, $group, $expire );
+}
+
+/**
+ * Checks whether the active object cache can flush a single group natively.
+ *
+ * @since 2.8.212
+ *
+ * @return bool True if wp_cache_flush_group() is supported.
+ */
+function geodir_cache_supports_flush_group() {
+	return function_exists( 'wp_cache_supports' ) && function_exists( 'wp_cache_flush_group' ) && wp_cache_supports( 'flush_group' );
+}
+
+/**
+ * Gets the current version salt for a cache group.
+ *
+ * Used when the object cache cannot flush a group natively (e.g. LiteSpeed
+ * Memcached/Redis etc).
+ *
+ * @since 2.8.212
+ *
+ * @param string $group Cache group.
+ * @param bool   $reset Optional. Whether to generate a new salt. Default false.
+ * @return string Cache group salt.
+ */
+function geodir_cache_group_salt( $group, $reset = false ) {
+	$salt_key = 'geodir_cache_salt:' . ( ! empty( $group ) ? $group : 'geodir_no_group' );
+
+	$salt = $reset ? false : wp_cache_get( $salt_key, 'geodir_cache_salts' );
+
+	if ( ! $salt ) {
+		$salt = substr( md5( microtime() . mt_rand() ), 0, 12 );
+
+		wp_cache_set( $salt_key, $salt, 'geodir_cache_salts' );
+	}
+
+	return $salt;
+}
+
+/**
+ * Builds the full cache key for a key in a group.
+ *
+ * @since 2.8.212
+ *
+ * @param int|string $key   Cache key.
+ * @param string     $group Optional. Cache group. Default empty.
+ * @return string Full cache key.
+ */
+function geodir_cache_group_key( $key, $group = '' ) {
+	$key = geodir_cache_prefix() . $key;
+
+	if ( ! geodir_cache_supports_flush_group() ) {
+		$key .= ':' . geodir_cache_group_salt( $group );
+	}
+
+	return $key;
 }
 
 /**
@@ -3042,7 +3096,7 @@ function geodir_cache_set( $key, $data, $group = '', $expire = 0 ) {
  * @return mixed|false The cache contents on success, false on failure to retrieve contents.
  */
 function geodir_cache_get( $key, $group = '', $force = false, &$found = null ) {
-	$key = geodir_cache_prefix() . $key;
+	$key = geodir_cache_group_key( $key, $group );
 
 	return wp_cache_get( $key, $group, $force, $found );
 }
@@ -3057,7 +3111,7 @@ function geodir_cache_get( $key, $group = '', $force = false, &$found = null ) {
  * @return bool True on successful removal, false on failure.
  */
 function geodir_cache_delete( $key, $group = '' ) {
-	$key = geodir_cache_prefix() . $key;
+	$key = geodir_cache_group_key( $key, $group );
 
 	return wp_cache_delete( $key, $group );
 }
@@ -3074,28 +3128,31 @@ function geodir_cache_flush() {
 }
 
 /**
- * Removes all cache items in a group, if the object cache implementation supports it.
+ * Removes all cache items in a group.
+ *
+ * Uses the native group flush when the object cache supports it, otherwise
+ * invalidates the group by changing its cache salt.
  *
  * @since 2.3.5
+ * @since 2.8.212 Uses a group salt instead of a shared key registry when flush_group is not supported.
  *
  * @param string $group Name of group to remove from cache.
  * @return bool True if group was flushed, false otherwise.
  */
 function geodir_cache_flush_group( $group ) {
-	if ( function_exists( 'wp_cache_supports' ) && wp_cache_supports( 'flush_group' ) ) {
+	if ( geodir_cache_supports_flush_group() ) {
 		return wp_cache_flush_group( $group );
-	} else {
-		$groups = wp_cache_get( 'geodir_cache_groups' );
-		$_group = ! empty( $group ) ? $group : 'geodir_no_group';
-
-		if ( ! empty( $groups ) && is_array( $groups ) && ! empty( $groups[ $_group ] ) && is_array( $groups[ $_group ] ) ) {
-			foreach ( $groups[ $_group ] as $cache_key ) {
-				if ( $cache_key ) {
-					wp_cache_delete( $cache_key, $group );
-				}
-			}
-		}
 	}
+
+	// Object cache can't flush a group, so invalidate it by changing the group salt.
+	geodir_cache_group_salt( $group, true );
+
+	// Remove the legacy (pre 2.8.212) key registry, it is no longer used.
+	if ( wp_cache_get( 'geodir_cache_groups' ) !== false ) {
+		wp_cache_delete( 'geodir_cache_groups' );
+	}
+
+	return true;
 }
 
 /**

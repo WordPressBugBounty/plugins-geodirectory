@@ -372,6 +372,9 @@ class GeoDir_Post_Data {
 					}
 				}
 			}
+
+			// Clear the post attachment cache once all files are saved.
+			GeoDir_Media::clear_attachment_cache( $post_id );
 		}
 
 		return $featured_image;
@@ -1534,7 +1537,84 @@ class GeoDir_Post_Data {
 			unset( $post_data['package_id'] );
 		}
 
+		// Custom fields marked "For admin use only" must never be set from the request by non-admins.
+		$post_type = self::get_save_post_type( $post_data );
+
+		if ( $post_type ) {
+			$field_keys = self::get_admin_use_field_keys( $post_type, $post_data );
+
+			foreach ( $field_keys as $field_key ) {
+				unset( $post_data[ $field_key ] );
+			}
+		}
+
 		return $post_data;
+	}
+
+	/**
+	 * Get the post type a save request is saved against.
+	 *
+	 * @since 2.8.212
+	 *
+	 * @param array $post_data Request data.
+	 * @return string Post type or empty.
+	 */
+	public static function get_save_post_type( $post_data ) {
+		$post_id = ! empty( $post_data['post_parent'] ) ? absint( $post_data['post_parent'] ) : ( ! empty( $post_data['ID'] ) ? absint( $post_data['ID'] ) : 0 );
+
+		if ( $post_id ) {
+			$post_type = get_post_type( $post_id );
+
+			if ( $post_type === 'revision' ) {
+				$parent_id = wp_get_post_parent_id( $post_id );
+				$post_type = $parent_id ? get_post_type( $parent_id ) : '';
+			}
+
+			return $post_type && geodir_is_gd_post_type( $post_type ) ? $post_type : '';
+		}
+
+		if ( ! empty( $post_data['post_type'] ) && is_scalar( $post_data['post_type'] ) ) {
+			$post_type = sanitize_key( $post_data['post_type'] );
+
+			if ( geodir_is_gd_post_type( $post_type ) ) {
+				return $post_type;
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Get the htmlvar names of the "For admin use only" custom fields of a post type.
+	 *
+	 * @since 2.8.212
+	 *
+	 * @param string $post_type Post type.
+	 * @param array  $post_data Optional. Request data.
+	 * @return array
+	 */
+	public static function get_admin_use_field_keys( $post_type, $post_data = array() ) {
+		$field_keys    = array();
+		$custom_fields = $post_type ? GeoDir_Settings_Cpt_Cf::get_cpt_custom_fields( $post_type ) : array();
+
+		if ( ! empty( $custom_fields ) ) {
+			foreach ( $custom_fields as $field ) {
+				if ( ! empty( $field->for_admin_use ) && ! empty( $field->htmlvar_name ) ) {
+					$field_keys[] = $field->htmlvar_name;
+				}
+			}
+		}
+
+		/**
+		 * Filter the keys of admin use only fields stripped from a non-admin save request.
+		 *
+		 * @since 2.8.196
+		 *
+		 * @param array  $field_keys Field keys.
+		 * @param string $post_type  Post type.
+		 * @param array  $post_data  Request data.
+		 */
+		return apply_filters( 'geodir_save_post_admin_use_field_keys', array_unique( $field_keys ), $post_type, $post_data );
 	}
 
 	/**
@@ -1658,15 +1738,24 @@ class GeoDir_Post_Data {
 			} elseif ( ! is_email( $user_email ) ) {
 				$error = new WP_Error( 'geodir_invalid_user_email', __( 'Invalid user email address.', 'geodirectory' ) );
 			} else {
-				$user_id_from_username = username_exists( $user_name );
-				$user_id_from_email = email_exists( $user_email );
-				$post_author = 0;
+				$user_id_from_username = (int) username_exists( $user_name );
+				$user_id_from_email    = (int) email_exists( $user_email );
+				$post_author           = 0;
+
+				// The account registered for this guest post on an earlier (auto) save, if any.
+				$post_id       = ! empty( $post_data['ID'] ) ? absint( $post_data['ID'] ) : 0;
+				$guest_user_id = $post_id && self::guest_owns_post( $post_id ) ? absint( get_post_meta( $post_id, '_gd_logged_out_post_user', true ) ) : 0;
 
 				// A logged out visitor can not prove they own an existing account, so the listing must
 				// not be attributed to that account (or consume its listing quota). Ask them to log in.
+				// The only exception is the account that was registered for this same guest post.
 				if ( $user_id_from_email ) { // user exists from email
-					$error = new WP_Error( 'geodir_user_email_exists', __( 'An account is already registered with this email address. Please log in to submit the listing.', 'geodirectory' ) );
-				} elseif ( $user_id_from_username ) { // user exists from username
+					if ( $guest_user_id && $user_id_from_email === $guest_user_id ) {
+						$post_author = $guest_user_id;
+					} else {
+						$error = new WP_Error( 'geodir_user_email_exists', __( 'An account is already registered with this email address. Please log in to submit the listing.', 'geodirectory' ) );
+					}
+				} elseif ( $user_id_from_username && $user_id_from_username !== $guest_user_id ) { // user exists from username
 					$error = new WP_Error( 'geodir_username_exists', __( 'An account is already registered with this username. Please log in to submit the listing.', 'geodirectory' ) );
 				} else { // register new user
 					$user_name = geodir_generate_unique_username( $user_name );
@@ -1681,6 +1770,12 @@ class GeoDir_Post_Data {
 						$error = $user_id;
 					} elseif ( $user_id ) {
 						$post_author = $user_id;
+
+						// Remember the account registered for this guest post, so later saves of the same post can use it.
+						if ( $post_id ) {
+							update_post_meta( $post_id, '_gd_logged_out_post_user', $user_id );
+						}
+
 						update_user_option( $user_id, 'default_password_nag', true, true ); //Set up the Password change nag.
 						do_action( 'register_new_user', $user_id ); // fire the new set registration action so the standard notifications are sent.
 					} else {
@@ -2406,7 +2501,8 @@ class GeoDir_Post_Data {
 		 */
 		$schema = apply_filters( 'geodir_details_schema', $schema, $post );
 
-		echo '<script type="application/ld+json">' . json_encode( $schema ) . '</script>';
+		// JSON_HEX_TAG encodes < and > so listing data can never close or alter the script element.
+		echo '<script type="application/ld+json">' . wp_json_encode( $schema, JSON_HEX_TAG | JSON_UNESCAPED_SLASHES ) . '</script>';
 
 		$facebook_og = '';
 
@@ -2751,10 +2847,14 @@ class GeoDir_Post_Data {
 		$strip_shortcodes = apply_filters( 'geodir_textarea_field_strip_shortcodes', true, $content, $args );
 
 		if ( $strip_shortcodes ) {
+			$field_key = ! empty( $args['field_key'] ) && is_string( $args['field_key'] ) ? $args['field_key'] : 'post_content';
+
 			if ( is_array( $content ) ) {
-				$content = array_map( 'geodir_strip_shortcodes', $content );
+				foreach ( $content as $key => $value ) {
+					$content[ $key ] = geodir_strip_shortcodes( $value, $field_key );
+				}
 			} else if ( is_scalar( $content ) ) {
-				$content = geodir_strip_shortcodes( $content );
+				$content = geodir_strip_shortcodes( $content, $field_key );
 			}
 		}
 
